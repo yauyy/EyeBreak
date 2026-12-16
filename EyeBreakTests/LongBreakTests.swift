@@ -133,6 +133,25 @@ struct LongBreakTests {
         #expect(longOnes == [.drinkWater, .walk, .drinkWater])
     }
 
+    @Test("重开后保留眼睛和起身两组动作的独立轮换位置", arguments: [4, 7])
+    func rotationSurvivesRelaunch(after rounds: Int) throws {
+        for _ in 1...rounds {
+            finishRound()
+            takeBreak()
+        }
+        let data = try JSONEncoder().encode(model.snapshot())
+        let restored = EyeBreakModel(
+            workInterval: 1200, restDuration: 20, reminder: spy,
+            now: { [clock] in clock.now }, idleTime: { 0 }, isInMeeting: { false }, isFullscreen: { false },
+            exerciseIndex: model.exerciseIndex, usesSystemTimer: false
+        )
+        restored.restore(try JSONDecoder().decode(EyeBreakModel.Snapshot.self, from: data))
+        clock.now += 1200
+        restored.tick()
+        #expect(restored.phase == .awaitingBreak)
+        #expect(restored.exercise == (rounds == 4 ? .rollEyes : .walk))
+    }
+
     @Test("稍后提醒保持同一次长休息，不多算一轮")
     func snoozeKeepsLongBreak() {
         for _ in 1...3 { finishRound(); takeBreak() }
@@ -393,6 +412,22 @@ struct TimedPauseTests {
         #expect(model.pausedUntil == nil)
         advance(2 * 3600)
         #expect(model.phase == .paused)
+    }
+
+    @Test("同一菜单内重复点击自动继续，第二次取消并保持普通暂停")
+    func toggleTwice() {
+        model.start()
+        model.pause()
+        let select = model.toggleTimedPause
+        for option in TimedPause.allCases {
+            select(option)
+            #expect(model.timedPause == option)
+            #expect(model.pausedUntil != nil)
+            select(option)
+            #expect(model.timedPause == nil)
+            #expect(model.pausedUntil == nil)
+            #expect(model.phase == .paused)
+        }
     }
 
     @Test("未在计时或休息中时选项无效")

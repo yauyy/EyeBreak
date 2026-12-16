@@ -292,6 +292,169 @@ struct ReminderChainsTests {
         #expect(sounds == 3)
     }
 
+    @Test("未确认的步骤回拨后暂时隐藏，重开再到点静默恢复，下一步照常响铃")
+    func rollbackKeepsUnacknowledgedStep() throws {
+        let context = ChainTestContext()
+        defer { context.clean() }
+        try context.saveExample()
+        context.scheduler.start()
+        context.now = context.date(hour: 8, minute: 5)
+        context.scheduler.tick()
+        let original = try #require(context.scheduler.pending.first)
+        context.now = context.date(hour: 8, minute: 4)
+        context.scheduler.systemTimeDidChange()
+        #expect(context.scheduler.pending.isEmpty)
+        context.scheduler.shutdown()
+        let reopened = context.makeScheduler()
+        defer { reopened.shutdown() }
+        var sounds = 0
+        reopened.onReminder = { sounds += 1 }
+        reopened.start()
+        #expect(reopened.pending.isEmpty)
+        context.now = context.date(hour: 8, minute: 5)
+        reopened.tick()
+        #expect(reopened.pending == [original])
+        #expect(sounds == 0)
+        context.now = context.date(hour: 8, minute: 15)
+        reopened.tick()
+        #expect(reopened.pending.map(\.title) == ["第三步"])
+        #expect(sounds == 1)
+    }
+
+    @Test("台北切换东京同一本地日不重新响铃，待确认状态随步骤保留", arguments: [true, false])
+    func timeZoneKeepsDailyDelivery(acknowledged: Bool) throws {
+        let context = ChainTestContext()
+        defer { context.clean() }
+        try context.store.save(ReminderChain(title: "主提醒", steps: [
+            ReminderChainStep(title: "第二步", intervalMinutes: 5),
+            ReminderChainStep(title: "第三步", intervalMinutes: 120)
+        ]))
+        var sounds = 0
+        context.scheduler.onReminder = { sounds += 1 }
+        context.scheduler.start()
+        context.now = context.date(day: 9, hour: 8, minute: 5)
+        context.scheduler.tick()
+        let original = try #require(context.scheduler.pending.first)
+        if acknowledged { context.scheduler.acknowledge(id: original.id) }
+        context.calendar.timeZone = TimeZone(identifier: "Asia/Tokyo")!
+        context.scheduler.systemTimeDidChange()
+        #expect(sounds == 1)
+        if acknowledged {
+            #expect(context.scheduler.pending.isEmpty)
+        } else {
+            let current = try #require(context.scheduler.pending.first)
+            #expect(current.title == "第二步")
+            #expect(current.scheduledAt == context.date(day: 9, hour: 8, minute: 5))
+            context.scheduler.acknowledge(id: current.id)
+        }
+        context.scheduler.shutdown()
+        let reopened = context.makeScheduler()
+        defer { reopened.shutdown() }
+        reopened.onReminder = { sounds += 1 }
+        reopened.start()
+        #expect(reopened.pending.isEmpty)
+        context.now = context.date(day: 9, hour: 10, minute: 5)
+        reopened.tick()
+        #expect(reopened.pending.map(\.title) == ["第三步"])
+        #expect(sounds == 2)
+    }
+
+    @Test("换区后待确认步骤早于原保存时间，回拨仍安排计时器并静默恢复")
+    func rollbackBeforeSaveAfterTimeZoneChange() throws {
+        let context = ChainTestContext()
+        defer { context.clean() }
+        try context.saveExample()
+        let scheduler = context.makeScheduler(usesSystemTimer: true)
+        defer { scheduler.shutdown() }
+        var sounds = 0
+        scheduler.onReminder = { sounds += 1 }
+        scheduler.start()
+        context.now = context.date(hour: 8, minute: 5)
+        scheduler.tick()
+        let original = try #require(scheduler.pending.first)
+        context.calendar.timeZone = TimeZone(identifier: "Asia/Tokyo")!
+        context.now = context.date(hour: 8, minute: 4)
+        scheduler.systemTimeDidChange()
+        #expect(scheduler.pending.isEmpty)
+        #expect(scheduler.timerDate == context.date(hour: 8, minute: 5))
+        context.now = context.date(hour: 8, minute: 5)
+        scheduler.tick()
+        #expect(scheduler.pending.first?.id == original.id)
+        #expect(sounds == 1)
+    }
+
+    @Test("跨午夜子步骤升级时合并同一日期旧记录，保留最高进度或同进度待确认项", arguments: [true, false])
+    func migratesLegacyOvernightDelivery(acknowledged: Bool) throws {
+        let context = ChainTestContext()
+        defer { context.clean() }
+        try context.store.save(ReminderChain(title: "主提醒", hour: 23, minute: 55, steps: [
+            ReminderChainStep(title: "第二步", intervalMinutes: 10)
+        ]))
+        context.scheduler.start()
+        context.now = context.date(day: 9, hour: 0, minute: 5)
+        context.scheduler.tick()
+        let original = try #require(context.scheduler.pending.first)
+        if acknowledged { context.scheduler.acknowledge(id: original.id) }
+        context.scheduler.shutdown()
+
+        let key = ReminderChainScheduler.storageKey
+        let data = try #require(context.defaults.data(forKey: key))
+        var archive = try #require(JSONSerialization.jsonObject(with: data) as? [String: Any])
+        var deliveries = try #require(archive["deliveries"] as? [String: [String: Any]])
+        let id = original.chainID.uuidString
+        var cycles = try #require(deliveries[id]?["cycles"] as? [[String: Any]])
+        cycles[0].removeValue(forKey: "localDay")
+        cycles[0].removeValue(forKey: "needsConfirmation")
+        // 旧版在东京和台北分别处理了同一天的提醒。第一条可能只响过主提醒，
+        // 也可能连子步骤都已确认，但第二条仍待确认。
+        let earlierStart = original.cycleStart.timeIntervalSinceReferenceDate - 3600
+        cycles.insert([
+            "cycleStart": earlierStart,
+            "lastDeliveredAt": earlierStart + (acknowledged ? 0 : 600)
+        ], at: 0)
+        deliveries[id]?["cycles"] = cycles
+        archive["deliveries"] = deliveries
+        var pending = try #require(archive["pending"] as? [[String: Any]])
+        if !pending.isEmpty { pending[0].removeValue(forKey: "localDay") }
+        archive["pending"] = pending
+        context.defaults.set(try JSONSerialization.data(withJSONObject: archive), forKey: key)
+
+        let reopened = context.makeScheduler()
+        defer { reopened.shutdown() }
+        var sounds = 0
+        reopened.onReminder = { sounds += 1 }
+        reopened.start()
+        #expect(reopened.pending == (acknowledged ? [] : [original]))
+        context.calendar.timeZone = TimeZone(identifier: "Asia/Tokyo")!
+        reopened.systemTimeDidChange()
+        #expect(reopened.pending.map(\.title) == (acknowledged ? [] : ["第二步"]))
+        #expect(sounds == 0)
+        context.now = context.date(day: 9, hour: 23, minute: 55)
+        reopened.tick()
+        #expect(reopened.pending.map(\.title) == ["主提醒"])
+        #expect(sounds == 1)
+    }
+
+    @Test("跨国际日期线的连续两轮即便绝对时间相同，也能独立确认")
+    func dateLineAcknowledgment() throws {
+        let context = ChainTestContext(timeZone: "Pacific/Honolulu")
+        defer { context.clean() }
+        try context.store.save(ReminderChain(title: "主提醒"))
+        context.scheduler.start()
+        context.now = context.date(hour: 8)
+        context.scheduler.tick()
+        let first = try #require(context.scheduler.pending.first)
+        context.scheduler.acknowledge(id: first.id)
+        context.calendar.timeZone = TimeZone(identifier: "Pacific/Kiritimati")!
+        context.scheduler.systemTimeDidChange()
+        let second = try #require(context.scheduler.pending.first)
+        #expect(second.cycleStart == first.cycleStart)
+        #expect(second.id != first.id)
+        context.scheduler.acknowledge(id: second.id)
+        context.scheduler.tick()
+        #expect(context.scheduler.pending.isEmpty)
+    }
+
     @Test("不同链消息并存，确认一条不影响另一条")
     func independentChains() throws {
         let context = ChainTestContext()
@@ -332,6 +495,17 @@ struct ReminderChainsTests {
         invalid.steps[0].intervalMinutes = 1380
         #expect(valid.validationMessage(calendar: context.calendar, now: context.now) == nil)
         #expect(invalid.validationMessage(calendar: context.calendar, now: context.now) != nil)
+    }
+
+    @Test("全年校验包含半年后只有半小时的夏令时切换")
+    func halfHourTransitionBoundary() {
+        let context = ChainTestContext(timeZone: "Australia/Lord_Howe")
+        defer { context.clean() }
+        context.now = context.date(month: 4, day: 20, hour: 9)
+        var chain = ReminderChain(title: "主提醒", steps: [ReminderChainStep(title: "后续", intervalMinutes: 1409)])
+        #expect(chain.validationMessage(calendar: context.calendar, now: context.now) == nil)
+        chain.steps[0].intervalMinutes = 1410
+        #expect(chain.validationMessage(calendar: context.calendar, now: context.now) != nil)
     }
 
     @Test("时区变化使当前轮变短时，运行时阻断不合法的整轮")

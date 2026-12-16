@@ -23,6 +23,26 @@ struct WorkSchedule: Codable, Equatable {
         return hour >= startHour || hour < endHour
     }
 
+    /// 时段外手动开始只覆盖到下次上班。按本地日历找边界，包括跨夜时段在周一零点重新生效的情况。
+    func nextStart(after date: Date, calendar: Calendar = .current) -> Date? {
+        guard isEnabled, Self.hourRange.contains(startHour) else { return nil }
+        var day = calendar.startOfDay(for: date)
+        for _ in 0...7 {
+            if day > date, contains(day, calendar: calendar),
+               !contains(day.addingTimeInterval(-1), calendar: calendar) {
+                return day
+            }
+            if startHour != endHour,
+               let start = calendar.date(bySettingHour: startHour, minute: 0, second: 0, of: day),
+               start > date, contains(start, calendar: calendar) {
+                return start
+            }
+            guard let next = calendar.date(byAdding: .day, value: 1, to: day) else { break }
+            day = calendar.startOfDay(for: next)
+        }
+        return nil
+    }
+
     /// 菜单里显示的时间段，例如 "9:00–19:00"
     var rangeText: String {
         "\(startHour):00–\(endHour):00"

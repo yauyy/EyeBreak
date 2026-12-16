@@ -2003,12 +2003,12 @@
         }
       }
     },
-    "设置…": {
+    "设置": {
       "localizations": {
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Settings…"
+            "value": "Settings"
           }
         }
       }

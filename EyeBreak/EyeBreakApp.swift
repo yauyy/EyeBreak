@@ -69,6 +69,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             restDuration: EyeBreakConfig.restDuration,
             reminder: sounds,
             isWorkTime: { [weak schedule] in schedule?.schedule.contains(Date()) ?? true },
+            nextWorkTime: { [weak schedule] date in schedule?.schedule.nextStart(after: date) },
             exerciseIndex: EyeBreakConfig.exerciseIndex,
             enabledExercises: EyeBreakConfig.enabledExercises,
             longBreak: EyeBreakConfig.longBreak
@@ -134,7 +135,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             .store(in: &cancellables)
         breakPanel = BreakPanelController(model: model, stats: stats)
         chainPanel = ReminderChainPanelController(scheduler: chainScheduler)
-        chainScheduler.onReminder = { [weak sounds] in sounds?.deliverReminder(restDuration: 0) }
+        chainScheduler.onReminder = { [weak sounds] in sounds?.deliverChainReminder() }
         chainScheduler.start()
         if EyeBreakConfig.autoStart {
             model.startAutomatically()
@@ -152,15 +153,27 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 model.setFocusHold(filter.pauseReminders)
             }
         }
-        // 跨过零点时刷新今日番茄和本周统计
-        NotificationCenter.default.publisher(for: .NSCalendarDayChanged)
-            .receive(on: RunLoop.main)
-            .sink { [stats] _ in MainActor.assumeIsolated { stats.refresh() } }
-            .store(in: &cancellables)
+        // 日期、时钟或时区变化后，打开的菜单也应立即显示本地日期对应的统计。
+        for name in [Notification.Name.NSCalendarDayChanged, .NSSystemTimeZoneDidChange, .NSSystemClockDidChange] {
+            NotificationCenter.default.publisher(for: name)
+                .receive(on: RunLoop.main)
+                .sink { [stats] _ in MainActor.assumeIsolated { stats.refresh() } }
+                .store(in: &cancellables)
+        }
         #if DEBUG
         Logger(subsystem: "EyeBreak", category: "debug")
             .notice("Idle seconds at launch: \(SystemIdle.seconds(), format: .fixed(precision: 1)), away threshold: \(EyeBreakConfig.awayThreshold), login item enabled: \(self.launchAtLogin.isEnabled), audio devices: \(MeetingDetector.audioDevices().count), running audio devices: \(MeetingDetector.audioDevices().filter(MeetingDetector.isAudioDeviceRunning).count), mic in use: \(MeetingDetector.isMicrophoneInUse()), visible windows: \((CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]])?.count ?? -1), frontmost fullscreen: \(FullscreenDetector.isFrontmostAppFullscreen())")
         #endif
+    }
+
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        guard !language.isReopening,
+              launchAtLogin.shouldKeepRunning(for: NSAppleEventManager.shared().currentAppleEvent) else {
+            return .terminateNow
+        }
+        Logger(subsystem: "EyeBreak", category: "login-item")
+            .notice("App Intents finished its background task, keeping the login item running")
+        return .terminateCancel
     }
 
     func applicationWillTerminate(_ notification: Notification) {

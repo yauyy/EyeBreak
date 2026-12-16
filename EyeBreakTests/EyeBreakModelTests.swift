@@ -197,6 +197,47 @@ struct EyeBreakModelTests {
         #expect(model.formattedRemaining == "18:59")
     }
 
+    @Test("系统时间前后跳变不改变正在进行的专注和休息，也不会提前记账")
+    func countdownUsesElapsedTime() {
+        let elapsed = FakeClock()
+        let timer = EyeBreakModel(
+            workInterval: 1200, restDuration: 20, reminder: spy,
+            now: { [clock] in clock.now }, monotonicNow: { elapsed.now.timeIntervalSinceReferenceDate },
+            idleTime: { 0 }, isInMeeting: { false }, isFullscreen: { false }, usesSystemTimer: false
+        )
+        var completed = 0
+        let subscription = timer.breakCompleted.sink { completed += 1 }
+        defer { subscription.cancel() }
+
+        timer.start()
+        elapsed.advance(60)
+        clock.advance(-3600)
+        timer.systemTimeDidChange()
+        #expect(timer.formattedRemaining == "19:00")
+        #expect(timer.snapshot().remaining == 1140)
+        timer.pause()
+        clock.advance(7200)
+        timer.start()
+        timer.systemTimeDidChange()
+        #expect(timer.remainingSeconds == 1140)
+        elapsed.advance(1140)
+        timer.tick()
+        #expect(timer.phase == .awaitingBreak)
+        #expect(spy.delivered.count == 1)
+
+        timer.startBreak()
+        clock.advance(3600)
+        timer.systemTimeDidChange()
+        #expect(timer.phase == .resting)
+        #expect(timer.remainingSeconds == 20)
+        #expect(completed == 0)
+        clock.advance(-7200)
+        elapsed.advance(20)
+        timer.tick()
+        #expect(timer.phase == .working)
+        #expect(completed == 1)
+    }
+
     @Test("TC-04/05 暂停时间不变，继续从暂停处恢复")
     func pauseAndResume() {
         model.start()
@@ -604,6 +645,46 @@ struct EyeBreakModelTests {
         #expect(model.phase == .working)
         #expect(model.formattedRemaining == "20:00")
         #expect(spy.delivered.isEmpty)
+    }
+
+    @Test("睡眠期间进程退出后按实际离开时长继续或开始新一轮", arguments: [60.0, 300.0, 3600.0])
+    func restoreInterruptedSleep(duration: TimeInterval) throws {
+        model.start()
+        advance(100)
+        var saved: EyeBreakModel.Snapshot?
+        model.onSnapshot = { saved = $0 }
+        let sleepStart = clock.now
+        model.systemWillSleep()
+        #expect(saved?.sleepStartedAt == sleepStart)
+        clock.advance(duration)
+        // 退出前最后一次快照不能把入睡时间改成进程终止时间。
+        model.shutdown()
+        let snapshot = try #require(saved)
+        let reopened = relaunch()
+        reopened.restore(try JSONDecoder().decode(EyeBreakModel.Snapshot.self, from: JSONEncoder().encode(snapshot)))
+        #expect(reopened.phase == .working)
+        #expect(reopened.remainingSeconds == (duration >= 300 ? 1200 : 1100))
+        #expect(reopened.snapshot().sleepStartedAt == nil)
+        #expect(spy.delivered.isEmpty)
+    }
+
+    @Test("手动暂停后合盖退出仍保持暂停，等待休息或休息中合盖退出重开直接专注", arguments: ["pause", "waiting", "rest"])
+    func restoreSleepByOriginalPhase(action: String) {
+        if action == "pause" {
+            model.start()
+            advance(60)
+            model.pause()
+        } else {
+            finishWorkRound()
+            if action == "rest" { model.startBreak() }
+        }
+        model.systemWillSleep()
+        clock.advance(30)
+        let reopened = relaunch()
+        reopened.restore(model.snapshot())
+        #expect(reopened.phase == (action == "pause" ? .paused : .working))
+        #expect(reopened.remainingSeconds == (action == "pause" ? 1140 : 1200))
+        #expect(spy.breakCompleteSounds == 0)
     }
 
     // MARK: - 离开电脑
@@ -1459,6 +1540,37 @@ struct EyeBreakModelTests {
         #expect(model.phase == .offHours)
     }
 
+    @Test("手动覆盖跨过完整工作日后失效，唤醒和新旧快照恢复一致", arguments: ["wake", "restore", "legacy"])
+    func overrideExpiresAcrossMissedWorkPeriod(action: String) {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = TimeZone(secondsFromGMT: 0)!
+        let schedule = WorkSchedule(isEnabled: true, startHour: 9, endHour: 19, weekdaysOnly: true)
+        let clock = clock
+        clock.now = calendar.date(from: DateComponents(year: 2026, month: 10, day: 13, hour: 20, minute: 30))!
+        func makeModel() -> EyeBreakModel {
+            EyeBreakModel(
+                workInterval: 1200, restDuration: 20, reminder: spy, now: { clock.now },
+                idleTime: { 0 }, isInMeeting: { false }, isFullscreen: { false },
+                isWorkTime: { schedule.contains(clock.now, calendar: calendar) },
+                nextWorkTime: { schedule.nextStart(after: $0, calendar: calendar) }, usesSystemTimer: false
+            )
+        }
+        let timer = makeModel()
+        timer.start()
+        var snapshot = timer.snapshot()
+        #expect(snapshot.scheduleOverrideUntil == calendar.date(from: DateComponents(year: 2026, month: 10, day: 14, hour: 9)))
+        if action == "legacy" { snapshot.scheduleOverrideUntil = nil }
+        if action == "wake" { timer.systemWillSleep() }
+        clock.advance(86400)
+        let restored = action == "wake" ? timer : makeModel()
+        if action == "wake" { restored.systemDidWake() } else { restored.restore(snapshot) }
+        #expect(restored.phase == .offHours)
+        #expect(!restored.isOverridingSchedule)
+        clock.advance(1200)
+        restored.tick()
+        #expect(spy.delivered.isEmpty)
+    }
+
     @Test("暂停中离开工作时段：保持暂停")
     func pausedStaysPausedOutsideWorkHours() {
         model.start()
@@ -1684,6 +1796,22 @@ struct EyeBreakModelTests {
         let reopened = relaunch()
         reopened.restore(snapshot)
         #expect(reopened.phase == .awaitingBreak)
+        #expect(spy.delivered.count == 1)
+    }
+
+    @Test("短暂退出后已下班，恢复时不会先发布休息提醒再收起", arguments: [false, true])
+    func restoreBreakOutsideWorkHours(resting: Bool) {
+        finishWorkRound()
+        if resting { model.startBreak() }
+        let snapshot = model.snapshot()
+        clock.workTime = false
+        clock.advance(30)
+        let reopened = relaunch()
+        var phases: [EyeBreakModel.Phase] = []
+        let subscription = reopened.$phase.dropFirst().sink { phases.append($0) }
+        defer { subscription.cancel() }
+        reopened.restore(snapshot)
+        #expect(phases == [.offHours])
         #expect(spy.delivered.count == 1)
     }
 

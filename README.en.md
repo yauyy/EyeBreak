@@ -43,7 +43,7 @@ If the GitHub Release download path returns HTTP 504, the [same signed 1.7 DMG i
 
 Routines run independently of the eye-break timer and appear in a persistent panel at the top left, using your chosen reminder sound. Keep EyeBreak running: it cannot alert while the app is closed or your Mac is asleep. On return, it shows only the latest due reminder in the current cycle with its original scheduled time, without replaying past cycles.
 
-**Also included**: today's tomatoes, a seven-day chart, achievements, Shortcuts actions, and in-app updates. Focus and rest lengths are right in the menu; **Settings…** (⌘,) holds appearance (System / Light / Dark), language (System / 简体中文 / English), sounds, the menu bar countdown, open at login, which eye exercises to use, and work hours. Appearance changes immediately; use **Reopen now** to apply a language change. The **Achievements** page in Settings shows all eight badges, their requirements, and your progress.
+**Also included**: today's tomatoes, a seven-day chart, achievements, Shortcuts actions, and in-app updates. Focus and rest lengths are right in the menu; **Settings** (⌘,) holds appearance (System / Light / Dark), language (System / 简体中文 / English), sounds, the menu bar countdown, open at login, which eye exercises to use, and work hours. Appearance changes immediately; use **Reopen now** to apply a language change. The **Achievements** page in Settings shows all eight badges, their requirements, and your progress.
 
 ## Privacy
 

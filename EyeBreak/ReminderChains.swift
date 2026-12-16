@@ -70,20 +70,31 @@ struct ReminderChain: Identifiable, Codable, Equatable {
 
     func validationMessage(calendar: Calendar = .current, now: Date = Date()) -> String? {
         if let message = basicValidationMessage { return message }
+        // 普通日的 1440 分钟上限已经由 basicValidationMessage 检查过。
+        // 只有时区偏移变化才可能缩短相邻主时间的间隔，检查切换前后即可。
+        // 同时检查切换日的下一轮，覆盖主时间本身在跳过的小时中，被顺延到 03:00 的情况。
+        guard !steps.isEmpty else { return nil }
         let totalSeconds = TimeInterval(totalIntervalMinutes) * 60
-        // 每天的实际长度不一定是 24 小时。提前检查一年内的短日，运行时仍逐轮兜底。
-        guard var start = nextMainDate(after: now.addingTimeInterval(-2 * 86400), calendar: calendar) else {
+        var cursor = now.addingTimeInterval(-2 * 86400)
+        guard let horizon = calendar.date(byAdding: .day, value: 372, to: cursor) else {
             return String(localized: "无法计算下一次主提醒，请检查系统日期。")
         }
-        for _ in 0..<372 {
-            guard let end = nextMainDate(after: start, calendar: calendar), end > start else {
+        while let change = calendar.timeZone.nextDaylightSavingTimeTransition(after: cursor), change <= horizon {
+            guard change > cursor,
+                  var start = nextMainDate(after: change.addingTimeInterval(-2 * 86400), calendar: calendar) else {
                 return String(localized: "无法计算下一次主提醒，请检查系统日期。")
             }
-            if totalSeconds >= end.timeIntervalSince(start) {
-                let minutes = Int(end.timeIntervalSince(start) / 60)
-                return String(localized: "当前时区存在不足 24 小时的提醒周期，累计间隔须少于 \(minutes) 分钟。")
+            while start <= change.addingTimeInterval(86400) {
+                guard let end = nextMainDate(after: start, calendar: calendar), end > start else {
+                    return String(localized: "无法计算下一次主提醒，请检查系统日期。")
+                }
+                if totalSeconds >= end.timeIntervalSince(start) {
+                    let minutes = Int(end.timeIntervalSince(start) / 60)
+                    return String(localized: "当前时区存在不足 24 小时的提醒周期，累计间隔须少于 \(minutes) 分钟。")
+                }
+                start = end
             }
-            start = end
+            cursor = change
         }
         return nil
     }
@@ -240,6 +251,8 @@ struct ReminderChainOccurrence: Identifiable, Codable, Equatable {
     var scheduledAt: Date
     var cycleStart: Date
     var cycleEnd: Date
+    /// 确认时使用展示的主提醒所属日期，避免切换时区后反推到另一轮。
+    var localDay: Int?
 }
 
 @MainActor
@@ -247,6 +260,12 @@ final class ReminderChainScheduler: ObservableObject {
     private struct CycleDelivery: Codable, Equatable {
         var cycleStart: Date
         var lastDeliveredAt: Date
+        // 旧归档没有以下两项，启动时从原计划时间和待确认队列补齐。
+        var localDay: Int?
+        var needsConfirmation: Bool?
+
+        /// 同一版本中每步偏移严格递增。跨时区时，主时间的绝对值会变，偏移不变。
+        var deliveredOffset: TimeInterval { lastDeliveredAt.timeIntervalSince(cycleStart) }
     }
 
     private struct DeliveryState: Codable, Equatable {
@@ -270,9 +289,8 @@ final class ReminderChainScheduler: ObservableObject {
     private let calendar: () -> Calendar
     private let usesSystemTimer: Bool
     private var deliveries: [String: DeliveryState] = [:]
-    private var restoredPending: [ReminderChainOccurrence]?
     private var timer: Timer?
-    private var timerDate: Date?
+    private(set) var timerDate: Date?
     private var configurationSubscription: AnyCancellable?
     private var workspaceObservers: [NSObjectProtocol] = []
     private var timeObservers: [NSObjectProtocol] = []
@@ -304,15 +322,48 @@ final class ReminderChainScheduler: ObservableObject {
         if let data = defaults.data(forKey: Self.storageKey),
            let archive = try? JSONDecoder().decode(Archive.self, from: data), archive.version == 1 {
             deliveries = archive.deliveries
-            restoredPending = archive.pending
+            let calendar = calendar()
+            for (key, var state) in archive.deliveries where state.cycles.contains(where: { $0.localDay == nil }) {
+                let pending = archive.pending.first { $0.chainID.uuidString == key }
+                state.cycles = Self.migrate(state.cycles, pending: pending, calendar: calendar)
+                deliveries[key] = state
+            }
+            if deliveries != archive.deliveries { persist(pending: archive.pending) }
         } else {
             deliveries = [:]
-            restoredPending = []
         }
         isRunning = true
         tick()
         guard usesSystemTimer else { return }
         observeSystemEvents()
+    }
+
+    /// 旧版切换时区后同一天可能已经记过多轮。只保留进度最远的一轮，
+    /// 偏移相同时保留仍待用户确认的那条。
+    private static func migrate(
+        _ cycles: [CycleDelivery], pending: ReminderChainOccurrence?, calendar: Calendar
+    ) -> [CycleDelivery] {
+        var result: [CycleDelivery] = []
+        var indices: [Int: Int] = [:]
+        for var cycle in cycles {
+            guard let day = cycle.localDay ?? localDay(of: cycle.cycleStart, calendar: calendar) else { continue }
+            cycle.localDay = day
+            if cycle.needsConfirmation == nil {
+                cycle.needsConfirmation = pending?.cycleStart == cycle.cycleStart
+                    && pending?.scheduledAt == cycle.lastDeliveredAt
+            }
+            if let i = indices[day] {
+                let previous = result[i]
+                if cycle.deliveredOffset > previous.deliveredOffset
+                    || (cycle.deliveredOffset == previous.deliveredOffset && cycle.needsConfirmation == true) {
+                    result[i] = cycle
+                }
+            } else {
+                indices[day] = result.count
+                result.append(cycle)
+            }
+        }
+        return result
     }
 
     func shutdown() {
@@ -329,8 +380,12 @@ final class ReminderChainScheduler: ObservableObject {
     }
 
     func acknowledge(id: String) {
+        guard let item = pending.first(where: { $0.id == id }) else { return }
+        let key = item.chainID.uuidString
+        if let index = deliveries[key]?.cycles.firstIndex(where: { $0.localDay == item.localDay }) {
+            deliveries[key]?.cycles[index].needsConfirmation = false
+        }
         let remaining = pending.filter { $0.id != id }
-        guard remaining != pending else { return }
         persist(pending: remaining)
         pending = remaining
     }
@@ -348,9 +403,6 @@ final class ReminderChainScheduler: ObservableObject {
         let date = now()
         let calendar = calendar()
         let previousDeliveries = deliveries
-        // 恢复的数据先参与当前配置/日期校验，绝不先发布过期面板再将其隐藏。
-        let previousPending = restoredPending ?? pending
-        restoredPending = nil
         var validIDs = Set<String>()
         var nextPending: [ReminderChainOccurrence] = []
         var shouldPlaySound = false
@@ -358,33 +410,40 @@ final class ReminderChainScheduler: ObservableObject {
             let chain = entry.chain
             let key = chain.id.uuidString
             validIDs.insert(key)
-            if deliveries[key]?.revision != entry.revision {
-                deliveries[key] = DeliveryState(revision: entry.revision)
-            }
+            var state = deliveries[key] ?? DeliveryState(revision: entry.revision)
+            if state.revision != entry.revision { state = DeliveryState(revision: entry.revision) }
+            defer { deliveries[key] = state }
             guard chain.isEnabled, chain.basicValidationMessage == nil,
                   let cycle = chain.cycle(containing: date, calendar: calendar),
-                  cycle.end > entry.startsAfter,
+                  let day = Self.localDay(of: cycle.start, calendar: calendar),
                   TimeInterval(chain.totalIntervalMinutes) * 60 < cycle.end.timeIntervalSince(cycle.start) else { continue }
 
-            // 保存或启用时已过去的步骤不补；本轮尚未到的步骤照常提醒。
-            let occurrences = occurrences(for: entry, start: cycle.start, end: cycle.end)
-                .filter { $0.scheduledAt > entry.startsAfter }
-            let due = occurrences.filter { $0.scheduledAt <= date }
-            guard let latest = due.last else { continue }
-            let watermark = deliveries[key]?.cycles.first(where: { $0.cycleStart == cycle.start })?.lastDeliveredAt ?? .distantPast
-            if latest.scheduledAt > watermark {
-                // 跳过已错过的旧步骤，仅呈现本轮最新一条；先持久化再让界面和声音可见。
-                var state = deliveries[key] ?? DeliveryState(revision: entry.revision)
-                state.cycles.removeAll { $0.cycleStart == cycle.start }
-                state.cycles.append(CycleDelivery(cycleStart: cycle.start, lastDeliveredAt: latest.scheduledAt))
-                if state.cycles.count > 400 { state.cycles.removeFirst(state.cycles.count - 400) }
-                deliveries[key] = state
-                nextPending.append(latest)
-                shouldPlaySound = true
-            } else if let previous = previousPending.first(where: { $0.chainID == chain.id }),
-                      due.contains(previous) {
-                nextPending.append(previous)
+            // 进入新一轮才清除旧轮未确认项。回拨到未到点时只隐藏，重新到点时静默恢复。
+            for i in state.cycles.indices where state.cycles[i].needsConfirmation == true
+                && (state.cycles[i].localDay ?? day) < day {
+                state.cycles[i].needsConfirmation = false
             }
+            guard let latest = occurrences(for: entry, start: cycle.start, end: cycle.end, day: day)
+                .last(where: { $0.scheduledAt <= date }) else { continue }
+            let offset = latest.scheduledAt.timeIntervalSince(cycle.start)
+            let index = state.cycles.firstIndex { $0.localDay == day }
+            let previous = index.map { state.cycles[$0] }
+            if let previous, offset <= previous.deliveredOffset {
+                guard offset == previous.deliveredOffset, previous.needsConfirmation == true else { continue }
+            } else {
+                // 保存或启用时已过去的步骤不补；本轮尚未到的步骤照常提醒。
+                guard latest.scheduledAt > entry.startsAfter else { continue }
+                shouldPlaySound = true
+            }
+            let delivery = CycleDelivery(
+                cycleStart: cycle.start, lastDeliveredAt: latest.scheduledAt, localDay: day, needsConfirmation: true
+            )
+            if delivery != previous {
+                if let index { state.cycles.remove(at: index) }
+                state.cycles.append(delivery)
+                if state.cycles.count > 400 { state.cycles.removeFirst(state.cycles.count - 400) }
+            }
+            nextPending.append(latest)
         }
         deliveries = deliveries.filter { validIDs.contains($0.key) }
         nextPending.sort {
@@ -398,12 +457,22 @@ final class ReminderChainScheduler: ObservableObject {
         if shouldPlaySound { onReminder?() }
     }
 
-    private func occurrences(for entry: ReminderChainStore.Entry, start: Date, end: Date) -> [ReminderChainOccurrence] {
+    /// 轮次按主提醒所属的当地日期识别，跨午夜的子步骤仍属于前一天的主提醒。
+    private static func localDay(of start: Date, calendar: Calendar) -> Int? {
+        var gregorian = Calendar(identifier: .gregorian)
+        gregorian.timeZone = calendar.timeZone
+        // ordinality(of: .day, in: .era) 在 macOS 可能按 UTC 换日，必须显式取当地年月日。
+        let parts = gregorian.dateComponents([.year, .month, .day], from: start)
+        guard let year = parts.year, let month = parts.month, let day = parts.day else { return nil }
+        return year * 10_000 + month * 100 + day
+    }
+
+    private func occurrences(for entry: ReminderChainStore.Entry, start: Date, end: Date, day: Int) -> [ReminderChainOccurrence] {
         let chain = entry.chain
-        let prefix = "\(chain.id.uuidString)/\(entry.revision.uuidString)/\(start.timeIntervalSince1970.bitPattern)"
+        let prefix = "\(chain.id.uuidString)/\(entry.revision.uuidString)/\(day)"
         var result = [ReminderChainOccurrence(
             id: prefix + "/main", chainID: chain.id, chainTitle: chain.title,
-            title: chain.title, scheduledAt: start, cycleStart: start, cycleEnd: end
+            title: chain.title, scheduledAt: start, cycleStart: start, cycleEnd: end, localDay: day
         )]
         var minutes = 0
         for step in chain.steps {
@@ -411,7 +480,7 @@ final class ReminderChainScheduler: ObservableObject {
             result.append(ReminderChainOccurrence(
                 id: prefix + "/" + step.id.uuidString, chainID: chain.id, chainTitle: chain.title,
                 title: step.title, scheduledAt: start.addingTimeInterval(TimeInterval(minutes) * 60),
-                cycleStart: start, cycleEnd: end
+                cycleStart: start, cycleEnd: end, localDay: day
             ))
         }
         return result
@@ -428,13 +497,18 @@ final class ReminderChainScheduler: ObservableObject {
         var next: Date?
         for entry in store.entries where entry.chain.isEnabled && entry.chain.basicValidationMessage == nil {
             let chain = entry.chain
-            if let main = chain.nextMainDate(after: max(date, entry.startsAfter), calendar: calendar) {
+            // 换区后，已经投递但尚未确认的步骤可能移到保存时刻之前。
+            // 回拨时仍要按新时区唤醒，是否属于新投递由 tick 的进度检查决定。
+            let awaitingConfirmation = deliveries[chain.id.uuidString]?.cycles.contains { $0.needsConfirmation == true } ?? false
+            let after = awaitingConfirmation ? date : max(date, entry.startsAfter)
+            if let main = chain.nextMainDate(after: after, calendar: calendar) {
                 next = min(next ?? main, main)
             }
             if let cycle = chain.cycle(containing: date, calendar: calendar),
+               let day = Self.localDay(of: cycle.start, calendar: calendar),
                TimeInterval(chain.totalIntervalMinutes) * 60 < cycle.end.timeIntervalSince(cycle.start),
-               let step = occurrences(for: entry, start: cycle.start, end: cycle.end)
-                .first(where: { $0.scheduledAt > max(date, entry.startsAfter) }) {
+               let step = occurrences(for: entry, start: cycle.start, end: cycle.end, day: day)
+                .first(where: { $0.scheduledAt > after }) {
                 next = min(next ?? step.scheduledAt, step.scheduledAt)
             }
         }

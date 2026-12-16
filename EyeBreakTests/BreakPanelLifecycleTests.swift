@@ -61,9 +61,9 @@ struct BreakPanelLifecycleTests {
 
         model.skipBreak()
         #expect(model.phase == .working)
-        // 等待真实 0.2 秒淡出及 SwiftUI 卸载，不能只用 orderOut 证明内容已经停止。
+        // SwiftUI 可先拆下外层容器，下一轮主循环再释放里面的原生圆环。两步都完成才算卸载。
         let unloaded = try await waitForUpdate(panel: panel) {
-            !panel.isVisible && firstRing(in: host) == nil
+            !panel.isVisible && firstRing(in: host) == nil && restingRing?.superview == nil
         }
         #expect(unloaded, "隐藏后倒计时原生视图仍留在面板内容树中")
         #expect(restingRing == nil || restingRing?.superview == nil)

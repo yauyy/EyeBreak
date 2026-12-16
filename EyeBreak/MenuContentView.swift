@@ -160,7 +160,7 @@ struct MenuBody: View {
             controlButtons
             if model.phase == .paused {
                 // 暂停后才出现：顺手选一个自动继续的时刻，不用记得回来点「继续」
-                TimedPauseRow(model: model)
+                TimedPauseRow(selection: model.timedPause, onSelect: model.toggleTimedPause)
             }
         }
     }
@@ -426,7 +426,8 @@ private struct MenuCountdownRing: View {
 
 /// 暂停后的「自动继续」选项：选中的胶囊高亮，再点一次取消自动继续。英文放不下时换成两行。
 private struct TimedPauseRow: View {
-    let model: EyeBreakModel
+    let selection: TimedPause?
+    let onSelect: (TimedPause) -> Void
 
     var body: some View {
         ViewThatFits(in: .horizontal) {
@@ -453,10 +454,8 @@ private struct TimedPauseRow: View {
     private var options: some View {
         HStack(spacing: 5) {
             ForEach(TimedPause.allCases, id: \.self) { option in
-                let selected = model.timedPause == option
-                Button {
-                    if selected { model.cancelTimedPause() } else { model.pause(for: option) }
-                } label: {
+                let selected = selection == option
+                Button { onSelect(option) } label: {
                     Text(verbatim: option.title)
                         .font(Theme.font(11, .semibold))
                         .lineLimit(1)
@@ -581,7 +580,7 @@ private struct VersionFooter: View {
 
     private var actions: some View {
         HStack(spacing: 4) {
-            Button("设置…", action: openSettings)
+            Button("设置", action: openSettings)
                 .buttonStyle(PillButtonStyle(kind: .plain, small: true))
             if updates.isConfigured {
                 Button("检查更新", action: updates.checkForUpdates)

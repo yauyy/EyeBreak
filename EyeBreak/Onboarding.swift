@@ -42,6 +42,13 @@ final class OnboardingWindowController: NSWindowController, NSWindowDelegate {
         window.isReleasedWhenClosed = false
         super.init(window: window)
         window.delegate = self
+    }
+
+    required init?(coder: NSCoder) { nil }
+
+    func prepareForPresentation() {
+        guard let window, window.contentViewController == nil else { return }
+        finishedPresentation = false
         let content = NSHostingController(rootView: OnboardingView(
             model: model,
             begin: { [weak self] in self?.beginOrDismiss() },
@@ -52,11 +59,9 @@ final class OnboardingWindowController: NSWindowController, NSWindowDelegate {
         window.setContentSize(content.view.fittingSize)
     }
 
-    required init?(coder: NSCoder) { nil }
-
     func present() {
         guard !EyeBreakConfig.isRunningTests, let window else { return }
-        finishedPresentation = false
+        prepareForPresentation()
         window.center()
         NSApp.activate(ignoringOtherApps: true)
         showWindow(nil)
@@ -64,6 +69,9 @@ final class OnboardingWindowController: NSWindowController, NSWindowDelegate {
     }
 
     func windowWillClose(_ notification: Notification) {
+        // 关闭窗口不会释放控制器，主动卸载视图以取消对计时模型的订阅。
+        window?.contentViewController = nil
+        window?.contentView = nil
         finishPresentation()
     }
 

@@ -139,6 +139,11 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
         window.makeKeyAndOrderFront(nil)
     }
 
+    func windowDidBecomeKey(_ notification: Notification) {
+        // 从系统设置返回时，立即反映用户刚刚批准或关闭的登录项。
+        launchAtLogin.refresh()
+    }
+
     func windowWillClose(_ notification: Notification) {
         // ⌘W、Esc、关闭按钮以及控制器 close() 都经过同一个释放入口。
         closedFrame = window?.frame

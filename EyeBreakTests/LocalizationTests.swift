@@ -36,7 +36,7 @@ struct LocalizationTests {
         ("连续 30 天都有番茄", "Collect tomatoes for 30 days in a row"),
         ("累计收集 50 个番茄", "Collect 50 tomatoes in total"),
         ("累计收集 100 个番茄", "Collect 100 tomatoes in total"),
-        ("设置…", "Settings…"),
+        ("设置", "Settings"),
         ("现在休息", "Rest now"),
         ("启用的动作", "Enabled exercises"),
         ("至少保留一个动作", "Keep at least one exercise enabled"),

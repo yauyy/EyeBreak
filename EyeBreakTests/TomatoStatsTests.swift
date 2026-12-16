@@ -92,6 +92,101 @@ struct TomatoStatsTests {
         defaults.removePersistentDomain(forName: suiteName)
     }
 
+    @Test("更换系统历法仍按当地公历记账，原有公历记录与连续天数保持不变")
+    func calendarChangePreservesGregorianDays() throws {
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        var buddhist = Calendar(identifier: .buddhist)
+        buddhist.timeZone = try #require(TimeZone(identifier: "Asia/Taipei"))
+        // UTC 12 日 17 点已经是台北 13 日。
+        let instant = date.addingTimeInterval(7 * 3600)
+        let original = ["2026-10-12": 3, "2026-10-13": 2]
+        defaults.set(original, forKey: "tomatoCounts")
+        let stats = TomatoStats(defaults: defaults, now: { instant }, calendar: buddhist)
+        #expect(stats.today == 2)
+        #expect(stats.streak == 2)
+        stats.recordBreak()
+        #expect(defaults.dictionary(forKey: "tomatoCounts") as? [String: Int] == ["2026-10-12": 3, "2026-10-13": 3])
+        var gregorian = calendar
+        gregorian.timeZone = buddhist.timeZone
+        let reopened = TomatoStats(defaults: defaults, now: { instant }, calendar: gregorian)
+        #expect(reopened.today == 3)
+        #expect(reopened.streak == 2)
+        #expect(reopened.lastSevenDays.suffix(2).map(\.count) == [3, 3])
+        #expect(reopened.total == 6)
+    }
+
+    @Test("旧版非公历日期仅迁移一次，混合记录合并前保留原始数据")
+    func migratesLocalCalendarOnce() {
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        var buddhist = Calendar(identifier: .buddhist)
+        buddhist.timeZone = calendar.timeZone
+        let original = ["2569-10-11": 3, "2569-10-12": 2, "2026-10-12": 1, "0001-01-01": 5]
+        defaults.set(original, forKey: "tomatoCounts")
+        let today = date
+        let stats = TomatoStats(defaults: defaults, now: { today }, calendar: buddhist)
+        #expect(stats.today == 3)
+        #expect(stats.streak == 2)
+        #expect(defaults.dictionary(forKey: "tomatoCounts") as? [String: Int] == original)
+        stats.recordBreak()
+        let reopened = TomatoStats(defaults: defaults, now: { today }, calendar: buddhist)
+        #expect(reopened.today == 4)
+        #expect(reopened.total == 12)
+        reopened.recordBreak()
+        #expect(defaults.dictionary(forKey: "tomatoCounts.beforeGregorian.v1") as? [String: Int] == original)
+        #expect(makeStats(at: today).today == 5)
+        #expect(makeStats(at: today).streak == 2)
+    }
+
+    @Test("升级前已切回公历，佛历和民国历旧键按日期合并，已有公历记录不会被覆盖")
+    func migratesOtherCalendarsAfterSwitchBack() {
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let original = [
+            "2569-10-10": 1, "0115-10-11": 2, "2569-10-12": 3,
+            "0115-10-12": 4, "2026-10-12": 5
+        ]
+        defaults.set(original, forKey: "tomatoCounts")
+        defaults.set(80, forKey: "tomatoTotal")
+        let stats = makeStats(at: date)
+        #expect(stats.lastSevenDays.suffix(3).map(\.count) == [1, 2, 12])
+        #expect(stats.streak == 3)
+        stats.recordBreak()
+        let reopened = makeStats(at: date)
+        #expect(reopened.today == 13)
+        #expect(reopened.total == 81)
+        #expect(defaults.dictionary(forKey: "tomatoCounts") as? [String: Int] == [
+            "2026-10-10": 1, "2026-10-11": 2, "2026-10-12": 13
+        ])
+        #expect(defaults.dictionary(forKey: "tomatoCounts.beforeGregorian.v1") as? [String: Int] == original)
+    }
+
+    @Test("旧版 401 天的连续记录在滚动清理、同日多次记账与重启后仍能延续，断签后重新计数")
+    func streakSurvivesPruningAndRestart() {
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.calendar = calendar
+        formatter.timeZone = calendar.timeZone
+        formatter.dateFormat = "yyyy-MM-dd"
+        let previous = Dictionary(uniqueKeysWithValues: (1...401).map { (formatter.string(from: day(-$0)), 1) })
+        defaults.set(previous, forKey: "tomatoCounts")
+        let stats = makeStats(at: date)
+        #expect(stats.streak == 401)
+        stats.recordBreak()
+        stats.recordBreak()
+        #expect(stats.streak == 402)
+        #expect(defaults.dictionary(forKey: "tomatoCounts")?.count == 401)
+        let tomorrow = makeStats(at: day(1))
+        #expect(tomorrow.streak == 402)
+        tomorrow.recordBreak()
+        #expect(makeStats(at: day(1)).streak == 403)
+        #expect(makeStats(at: day(2)).streak == 403)
+        let afterGap = makeStats(at: day(3))
+        #expect(afterGap.streak == 0)
+        afterGap.recordBreak()
+        #expect(makeStats(at: day(3)).streak == 1)
+        #expect(afterGap.total == 405)
+    }
+
     @Test("超过一年的旧记录会被清理")
     func prunesOldRecords() {
         makeStats(at: day(-500)).recordBreak()

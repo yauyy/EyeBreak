@@ -56,6 +56,23 @@ struct ReminderChainViewTests {
         #expect(draft.preview(for: draft.steps[1].id, after: now, calendar: calendar) == nil)
     }
 
+    @Test("列表和编辑预览都按夏令时切换日的真实间隔显示")
+    func daylightSavingPreview() throws {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = try #require(TimeZone(identifier: "America/New_York"))
+        let now = Self.date(2026, 3, 8, 5, 0)
+        let step = ReminderChainStep(title: "第二步", intervalMinutes: 60)
+        let chain = ReminderChain(title: "第一步", hour: 1, minute: 30, steps: [step])
+        let preview = try #require(ReminderChainPreview(chain: chain, after: now, calendar: calendar))
+        #expect(preview.mainTime == "01:30")
+        #expect(preview.stepTime(step.id) == "03:30")
+        let draft = ReminderChainDraft(chain: chain)
+        #expect(draft.preview(for: step.id, after: now, calendar: calendar) == preview.start.addingTimeInterval(3600))
+        let fall = try #require(ReminderChainPreview(chain: chain, after: Self.date(2026, 11, 1, 4, 0), calendar: calendar))
+        #expect(fall.mainTime == "01:30")
+        #expect(fall.stepTime(step.id) == "01:30")
+    }
+
     @Test("真实连环提醒面板到点显示，确认卸载内容，下一步重新挂载")
     func panelLifecycle() async throws {
         try #require(NSScreen.main != nil, "需要可用的图形会话")

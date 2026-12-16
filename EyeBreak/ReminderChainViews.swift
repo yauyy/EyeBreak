@@ -46,18 +46,43 @@ struct ReminderChainDraft: Equatable {
 
     /// 只预览下一轮实际日历时间，越界或溢出时不生成误导性的时刻。
     func preview(for stepID: UUID, after now: Date = Date(), calendar: Calendar = .current) -> Date? {
-        guard let chain, let start = chain.nextMainDate(after: now, calendar: calendar),
+        guard let chain else { return nil }
+        return ReminderChainPreview(chain: chain, after: now, calendar: calendar)?.steps[stepID]
+    }
+}
+
+/// 列表和编辑器共用下一轮预览。与调度器一样从主提醒的绝对时刻累加实际分钟数。
+struct ReminderChainPreview {
+    let start: Date
+    private let calendar: Calendar
+    private(set) var steps: [UUID: Date] = [:]
+
+    init?(chain: ReminderChain, after now: Date = Date(), calendar: Calendar = .current) {
+        guard let start = chain.nextMainDate(after: now, calendar: calendar),
               let next = chain.nextMainDate(after: start, calendar: calendar) else { return nil }
+        self.start = start
+        self.calendar = calendar
         var cumulative = 0
         for step in chain.steps {
-            let sum = cumulative.addingReportingOverflow(step.intervalMinutes)
-            guard !sum.overflow, sum.partialValue > 0, sum.partialValue < 1440 else { return nil }
-            cumulative = sum.partialValue
+            guard step.intervalMinutes > 0, step.intervalMinutes < 1440 - cumulative else { break }
+            cumulative += step.intervalMinutes
             let date = start.addingTimeInterval(TimeInterval(cumulative) * 60)
-            guard date < next else { return nil }
-            if step.id == stepID { return date }
+            guard date < next else { break }
+            steps[step.id] = date
         }
-        return nil
+    }
+
+    var mainTime: String { timeText(for: start) }
+
+    func stepTime(_ id: UUID) -> String {
+        guard let date = steps[id] else { return "--:--" }
+        return timeText(for: date)
+    }
+
+    private func timeText(for date: Date) -> String {
+        let parts = calendar.dateComponents([.hour, .minute], from: date)
+        let text = String(format: "%02d:%02d", parts.hour ?? 0, parts.minute ?? 0)
+        return calendar.isDate(date, inSameDayAs: start) ? text : String(localized: "次日 \(text)")
     }
 }
 
@@ -161,17 +186,6 @@ struct ReminderChainSettingsView: View {
         }
         .settingsCard()
     }
-
-    static func clockText(hour: Int, minute: Int) -> String {
-        String(format: "%02d:%02d", hour, minute)
-    }
-
-    /// 列表展示用：按每天的主时间加累计分钟，跨过零点标「次日」。
-    static func clockText(hour: Int, minute: Int, offset: Int) -> String {
-        let total = hour * 60 + minute + offset
-        let text = clockText(hour: (total / 60) % 24, minute: total % 60)
-        return total >= 1440 ? String(localized: "次日 \(text)") : text
-    }
 }
 
 /// 一组提醒的时间线：每行「时刻 + 内容」，比一句摘要更直观。
@@ -201,15 +215,10 @@ private struct ReminderChainTimeline: View {
     }
 
     private var rows: [(time: String, title: String)] {
-        var offset = 0
-        var result = [(ReminderChainSettingsView.clockText(hour: chain.hour, minute: chain.minute), chain.title)]
-        for step in chain.steps {
-            let sum = offset.addingReportingOverflow(step.intervalMinutes)
-            guard !sum.overflow, sum.partialValue < 2880 else { break }
-            offset = sum.partialValue
-            result.append((ReminderChainSettingsView.clockText(hour: chain.hour, minute: chain.minute, offset: offset), step.title))
+        let preview = ReminderChainPreview(chain: chain)
+        return [(preview?.mainTime ?? "--:--", chain.title)] + chain.steps.map { step in
+            (preview?.stepTime(step.id) ?? "--:--", step.title)
         }
-        return result
     }
 }
 
@@ -261,6 +270,7 @@ struct ReminderChainEditorView: View {
     var body: some View {
         let validation = draft.validationMessage()
         let shownError = saveError ?? (hasBlankTitle ? nil : validation)
+        let preview = draft.chain.flatMap { ReminderChainPreview(chain: $0) }
         return VStack(alignment: .leading, spacing: 18) {
             Text(isNew ? "新增提醒" : "编辑提醒")
                 .font(Theme.font(18, .bold))
@@ -297,7 +307,7 @@ struct ReminderChainEditorView: View {
                         TextField("提醒内容", text: $step.title)
                             .textFieldStyle(.roundedBorder)
                             .accessibilityLabel("后续提醒内容")
-                        Text(verbatim: previewText(for: step.id))
+                        Text(verbatim: preview?.stepTime(step.id) ?? "--:--")
                             .font(Theme.font(12, .medium))
                             .monospacedDigit()
                             .foregroundStyle(Theme.inkSoft)
@@ -340,16 +350,6 @@ struct ReminderChainEditorView: View {
         }
         .foregroundStyle(Theme.ink)
         .onChange(of: draft) { _ in saveError = nil }
-    }
-
-    /// 只显示时刻；跨过零点时加「次日」，无效间隔时显示占位。
-    private func previewText(for stepID: UUID) -> String {
-        let calendar = Calendar.current
-        guard let date = draft.preview(for: stepID, calendar: calendar),
-              let start = draft.chain?.nextMainDate(after: Date(), calendar: calendar) else { return "--:--" }
-        let parts = calendar.dateComponents([.hour, .minute], from: date)
-        let text = ReminderChainSettingsView.clockText(hour: parts.hour ?? 0, minute: parts.minute ?? 0)
-        return calendar.isDate(date, inSameDayAs: start) ? text : String(localized: "次日 \(text)")
     }
 }
 

@@ -43,6 +43,9 @@ final class EyeBreakModel: ObservableObject {
         var savedAt: Date
         /// 工作时段外用户手动开始了计时（旧版本快照没有这个字段）
         var overridesSchedule: Bool?
+        var scheduleOverrideUntil: Date?
+        /// 仅系统睡眠导致的暂停需要自动继续，普通暂停不写入这个字段。
+        var sleepStartedAt: Date?
         /// 本轮是否为稍后提醒；旧版本缺失时按普通专注恢复
         var isSnoozing: Bool?
         /// 本轮专注实际总时长；旧版本缺失时使用当前专注设置
@@ -53,6 +56,8 @@ final class EyeBreakModel: ObservableObject {
         /// 等待或进行中的休息是否为长休息，以及距离下次长休息已完成的轮数
         var isLongBreak: Bool?
         var roundsSinceLongBreak: Int?
+        var lastEyeExerciseIndex: Int?
+        var lastBodyExerciseIndex: Int?
     }
 
     @Published private(set) var phase: Phase = .idle {
@@ -114,7 +119,9 @@ final class EyeBreakModel: ObservableObject {
     var onSnapshot: ((Snapshot) -> Void)?
 
     private let reminder: ReminderDelivering
+    /// 本地日期用于工作时段、定时暂停与跨进程恢复，运行中的倒计时使用单调时钟。
     private let now: () -> Date
+    private let monotonicNow: () -> TimeInterval
     /// 距离上次键盘鼠标操作过去的秒数
     private let idleTime: () -> TimeInterval
     /// 是否正在开会（麦克风被任意 App 使用）
@@ -123,6 +130,7 @@ final class EyeBreakModel: ObservableObject {
     private let isFullscreen: @MainActor () -> Bool
     /// 当前是否在工作时段内（未启用工作时段时恒为 true）
     private let isWorkTime: () -> Bool
+    private let nextWorkTime: (Date) -> Date?
     /// 无操作超过这个时长判定为离开；睡眠超过这个时长也视为已经休息过
     private let awayThreshold: TimeInterval
     private let snoozeInterval: TimeInterval
@@ -133,9 +141,9 @@ final class EyeBreakModel: ObservableObject {
     private let usesSystemTimer: Bool
     private let logger = Logger(subsystem: "EyeBreak", category: "timer")
 
-    /// 运行中：本阶段结束的绝对时间点。
+    /// 运行中：本阶段结束的单调时钟读数。
     /// 用截止时间而不是"每秒减 1"，Timer 回调即使因系统负载延迟，剩余时间也不会累计漂移。
-    private var deadline: Date?
+    private var deadline: TimeInterval?
     /// 暂停中：保存的专注剩余时间。
     private var pausedRemaining: TimeInterval
     /// 全局唯一的刷新计时器，创建前总会先销毁旧的。
@@ -144,18 +152,16 @@ final class EyeBreakModel: ObservableObject {
     var activeTimerCount: Int { ticker?.isValid == true ? 1 : 0 }
     var activeTimerInterval: TimeInterval? { ticker?.isValid == true ? ticker?.timeInterval : nil }
     private(set) var tickerStartCount = 0
-    /// 睡眠前处于专注计时中，唤醒后据此恢复。
-    private var resumeAfterWake = false
-    /// 睡眠前处于等待休息/休息中：睡眠期间眼睛已离开屏幕，唤醒后直接开始新一轮专注。
-    private var newRoundAfterWake = false
+    /// 只记录因睡眠中断的专注或休息，原进程用单调时钟计算睡眠时长，重开时用快照中的日期。
+    private var sleepStart: (date: Date, instant: TimeInterval)?
     /// 工作时段外用户手动开始了计时：本次时段外不再自动冻结，直到下次进入工作时段
-    private var overridesSchedule = false
+    private var scheduleOverrideUntil: Date?
+    private var overridesSchedule: Bool { scheduleOverrideUntil != nil }
     /// 上一次检查时是否在工作时段内，用于发现「刚进入工作时段」
     private var wasWorkTime: Bool?
-    private var sleepStartedAt: Date?
     /// 退出过程中不再保存快照，避免把退出时的清理状态当成用户状态
     private var isPersistenceEnabled = true
-    private var lastPersistedAt: Date?
+    private var lastPersistedAt: TimeInterval = -.infinity
     private static let persistInterval: TimeInterval = 30
     private var observers: [NSObjectProtocol] = []
     private var timeObservers: [NSObjectProtocol] = []
@@ -164,12 +170,14 @@ final class EyeBreakModel: ObservableObject {
         workInterval: TimeInterval,
         restDuration: TimeInterval,
         reminder: ReminderDelivering,
-        now: @escaping () -> Date = Date.init,
+        now: (() -> Date)? = nil,
+        monotonicNow: (() -> TimeInterval)? = nil,
         idleTime: @escaping () -> TimeInterval = SystemIdle.seconds,
         // 系统检测较重（枚举音频设备、复制窗口列表），每 5 秒最多真正检测一次
         isInMeeting: @escaping @MainActor () -> Bool = ThrottledCheck(every: 5, MeetingDetector.isInMeeting).value,
         isFullscreen: @escaping @MainActor () -> Bool = ThrottledCheck(every: 5, FullscreenDetector.isFrontmostAppFullscreen).value,
         isWorkTime: @escaping () -> Bool = { true },
+        nextWorkTime: @escaping (Date) -> Date? = { _ in nil },
         awayThreshold: TimeInterval = EyeBreakConfig.awayThreshold,
         snoozeInterval: TimeInterval = EyeBreakConfig.snoozeInterval,
         exerciseIndex: Int = -1,
@@ -183,11 +191,21 @@ final class EyeBreakModel: ObservableObject {
         self.workInterval = workInterval
         self.restDuration = restDuration
         self.reminder = reminder
-        self.now = now
+        self.now = now ?? Date.init
+        if let monotonicNow {
+            self.monotonicNow = monotonicNow
+        } else if let now {
+            // 单独注入假时钟时，测试可继续用它推进完整计时流程。
+            self.monotonicNow = { now().timeIntervalSinceReferenceDate }
+        } else {
+            let origin = ContinuousClock.now
+            self.monotonicNow = { (ContinuousClock.now - origin) / .seconds(1) }
+        }
         self.idleTime = idleTime
         self.isInMeeting = isInMeeting
         self.isFullscreen = isFullscreen
         self.isWorkTime = isWorkTime
+        self.nextWorkTime = nextWorkTime
         self.awayThreshold = awayThreshold
         self.snoozeInterval = snoozeInterval
         roundTotal = workInterval
@@ -302,6 +320,15 @@ final class EyeBreakModel: ObservableObject {
         startTicker()
         logger.notice("Paused until \(self.pausedUntil ?? self.now(), privacy: .public)")
         persist()
+    }
+
+    /// 同一菜单会反复使用按钮动作，点击时再判断当前选择。
+    func toggleTimedPause(_ choice: TimedPause) {
+        if timedPause == choice {
+            cancelTimedPause()
+        } else {
+            pause(for: choice)
+        }
     }
 
     /// 取消自动继续，保持普通暂停。
@@ -430,11 +457,12 @@ final class EyeBreakModel: ObservableObject {
     /// 设置已经写入后立即重算；手动覆盖仍由原有工作时段规则处理。
     func workScheduleDidChange() {
         tick()
+        if overridesSchedule { applyUserScheduleOverride() }
     }
 
     /// 墙上时钟或时区变化不能等待工作时段外的下一次低频刷新。
     func systemTimeDidChange() {
-        tick()
+        workScheduleDidChange()
     }
 
     /// 退出前调用：停止计时、撤销提醒、移除系统监听。
@@ -443,8 +471,7 @@ final class EyeBreakModel: ObservableObject {
         isPersistenceEnabled = false
         stopTicker()
         deadline = nil
-        resumeAfterWake = false
-        newRoundAfterWake = false
+        sleepStart = nil
         phase = .idle
         reminder.cancelPendingReminders()
         let center = NSWorkspace.shared.notificationCenter
@@ -477,29 +504,43 @@ final class EyeBreakModel: ObservableObject {
         }
         return Snapshot(
             phase: saved, remaining: remaining, savedAt: now(), overridesSchedule: overridesSchedule,
+            scheduleOverrideUntil: scheduleOverrideUntil, sleepStartedAt: sleepStart?.date,
             isSnoozing: isSnoozing, roundTotal: roundTotal,
             pausedUntil: pausedUntil, timedPause: timedPause,
-            isLongBreak: isLongBreak, roundsSinceLongBreak: roundsSinceLongBreak
+            isLongBreak: isLongBreak, roundsSinceLongBreak: roundsSinceLongBreak,
+            lastEyeExerciseIndex: lastEyeExerciseIndex, lastBodyExerciseIndex: lastBodyExerciseIndex
         )
     }
 
     /// 启动时恢复上次退出前的状态。离开超过离开阈值（例如重启电脑）视为已经休息过。
     func restore(_ snapshot: Snapshot) {
         guard phase == .idle else { return }
-        let elapsed = max(0, now().timeIntervalSince(snapshot.savedAt))
+        let date = now()
+        let elapsed = max(0, date.timeIntervalSince(snapshot.sleepStartedAt ?? snapshot.savedAt))
         let wasAwayLong = elapsed >= awayThreshold
-        overridesSchedule = snapshot.overridesSchedule ?? false
+        if snapshot.overridesSchedule == true {
+            scheduleOverrideUntil = snapshot.scheduleOverrideUntil ?? nextWorkTime(snapshot.savedAt) ?? .distantFuture
+        }
+        let inWorkTime = currentWorkTime()
         let restoredTotal = snapshot.roundTotal.flatMap { $0 > 0 ? $0 : nil } ?? workInterval
         let restoredSnoozing = snapshot.isSnoozing ?? false
         // 先还原长休息状态，再进入各阶段：开始新一轮会按规则清掉它。
         roundsSinceLongBreak = max(0, snapshot.roundsSinceLongBreak ?? 0)
         isLongBreak = snapshot.isLongBreak ?? false
+        if let index = snapshot.lastEyeExerciseIndex { rememberExercise(index: index) }
+        if let index = snapshot.lastBodyExerciseIndex { rememberExercise(index: index) }
+        // 在发布阶段前检查工作时段，防止先显示休息面板并播报、下一秒才收起。
+        let resumePause = snapshot.sleepStartedAt != nil || snapshot.pausedUntil.map { $0 <= date } == true
+        if !inWorkTime, !overridesSchedule, snapshot.phase != .idle, snapshot.phase != .paused || resumePause {
+            enterOffHours()
+            return
+        }
         switch snapshot.phase {
         case .idle:
             return
         case .paused:
-            if let until = snapshot.pausedUntil, until <= now() {
-                // 定时暂停在关闭期间已经到点：离开很久就开始新一轮，否则接着暂停前的进度计时
+            if resumePause {
+                // 睡眠打断了专注，或定时暂停在关闭期间到点。短暂离开时保留原进度。
                 if wasAwayLong {
                     beginWorking(remaining: workInterval)
                 } else {
@@ -525,7 +566,7 @@ final class EyeBreakModel: ObservableObject {
                 )
             }
         case .awaitingBreak, .resting:
-            if wasAwayLong {
+            if wasAwayLong || snapshot.sleepStartedAt != nil {
                 beginWorking(remaining: workInterval)
             } else {
                 // 重新弹出提醒，但不再重复播放提醒音
@@ -534,21 +575,15 @@ final class EyeBreakModel: ObservableObject {
                 startTicker()
                 updateDisplay()
             }
-        case .away:
+        case .away, .offHours:
             beginWorking(remaining: workInterval)
-        case .offHours:
-            if isWorkTime() {
-                beginWorking(remaining: workInterval)
-            } else {
-                enterOffHours()
-            }
         }
         logger.notice("Restored \(snapshot.phase.rawValue, privacy: .public) after \(elapsed, format: .fixed(precision: 0))s")
     }
 
     private func persist() {
         guard isPersistenceEnabled else { return }
-        lastPersistedAt = now()
+        lastPersistedAt = monotonicNow()
         onSnapshot?(snapshot())
     }
 
@@ -581,9 +616,10 @@ final class EyeBreakModel: ObservableObject {
             break
         }
 
-        guard let deadline, now() >= deadline else {
+        let instant = monotonicNow()
+        guard let deadline, instant >= deadline else {
             updateDisplay()
-            if phase == .working, now().timeIntervalSince(lastPersistedAt ?? .distantPast) >= Self.persistInterval {
+            if phase == .working, instant - lastPersistedAt >= Self.persistInterval {
                 persist()
             }
             return
@@ -629,14 +665,22 @@ final class EyeBreakModel: ObservableObject {
         }
     }
 
+    /// 睡眠或退出可能跨过整个工作时段，不能只依赖实际观察到上班来结束覆盖。
+    private func currentWorkTime() -> Bool {
+        let inWorkTime = isWorkTime()
+        if let until = scheduleOverrideUntil, inWorkTime || now() >= until {
+            scheduleOverrideUntil = nil
+        }
+        return inWorkTime
+    }
+
     /// 处理工作时段的进出；返回 true 表示本次 tick 已处理完毕
     private func checkWorkSchedule() -> Bool {
-        let inWorkTime = isWorkTime()
+        let inWorkTime = currentWorkTime()
         let justStarted = wasWorkTime == false && inWorkTime
         wasWorkTime = inWorkTime
 
         if inWorkTime {
-            overridesSchedule = false
             if phase == .offHours || (justStarted && phase == .away) {
                 logger.notice("Work hours started, starting a new round")
                 beginWorking(remaining: workInterval)
@@ -689,13 +733,13 @@ final class EyeBreakModel: ObservableObject {
 
     /// 所有用户主动开始计时的入口统一处理，自动恢复和自动下一轮不调用这里。
     private func applyUserScheduleOverride() {
-        if !isWorkTime() { overridesSchedule = true }
+        scheduleOverrideUntil = isWorkTime() ? nil : (nextWorkTime(now()) ?? .distantFuture)
     }
 
     private func beginResting() {
         clearTimedPause()
         currentRestDuration = plannedBreakDuration
-        deadline = now().addingTimeInterval(currentRestDuration)
+        deadline = monotonicNow() + currentRestDuration
         phase = .resting
         startTicker()
         updateDisplay()
@@ -738,7 +782,7 @@ final class EyeBreakModel: ObservableObject {
         // 稍后提醒延续同一次休息，长休息标记要留到真正开始休息；新一轮才清掉
         if !snoozing, isLongBreak { isLongBreak = false }
         deferReason = nil
-        deadline = now().addingTimeInterval(max(0, remaining))
+        deadline = monotonicNow() + max(0, remaining)
         phase = .working
         startTicker()
         updateDisplay()
@@ -747,7 +791,7 @@ final class EyeBreakModel: ObservableObject {
     /// 从暂停处继续，保留本轮的总时长和是否为稍后提醒
     private func resumeWorking() {
         clearTimedPause()
-        deadline = now().addingTimeInterval(max(0, pausedRemaining))
+        deadline = monotonicNow() + max(0, pausedRemaining)
         phase = .working
         startTicker()
         updateDisplay()
@@ -755,7 +799,7 @@ final class EyeBreakModel: ObservableObject {
 
     private func currentRemaining() -> TimeInterval {
         guard let deadline else { return pausedRemaining }
-        return max(0, deadline.timeIntervalSince(now()))
+        return max(0, deadline - monotonicNow())
     }
 
     private func updateDisplay() {
@@ -805,17 +849,19 @@ final class EyeBreakModel: ObservableObject {
     // MARK: - 睡眠与唤醒
 
     func systemWillSleep() {
-        sleepStartedAt = now()
+        guard sleepStart == nil else { return }
         switch phase {
         case .working:
             logger.notice("System will sleep, pausing work with \(self.currentRemaining(), format: .fixed(precision: 1))s left")
+            // pause() 切换阶段时会同步保存快照，须先记下暂停原因。
+            sleepStart = (now(), monotonicNow())
             pause()
-            resumeAfterWake = true
         case .awaitingBreak, .resting:
             logger.notice("System will sleep during break")
+            sleepStart = (now(), monotonicNow())
             stopTicker()
             deadline = nil
-            newRoundAfterWake = true
+            persist()
         case .idle, .paused, .away, .offHours:
             break
         }
@@ -824,11 +870,10 @@ final class EyeBreakModel: ObservableObject {
     func systemDidWake() {
         // 无论睡前处于哪个阶段，唤醒都立即重新判断工作时段。
         defer { _ = checkWorkSchedule() }
-        let sleptLong = sleepStartedAt.map { now().timeIntervalSince($0) >= awayThreshold } ?? false
-        sleepStartedAt = nil
-        if resumeAfterWake {
-            resumeAfterWake = false
-            if sleptLong {
+        guard let sleepStart else { return }
+        self.sleepStart = nil
+        if phase == .paused {
+            if monotonicNow() - sleepStart.instant >= awayThreshold {
                 // 睡了很久，眼睛已经休息过，直接开始新一轮
                 logger.notice("System did wake after a long sleep, starting a new round")
                 beginWorking(remaining: workInterval)
@@ -836,8 +881,7 @@ final class EyeBreakModel: ObservableObject {
                 logger.notice("System did wake, resuming work")
                 resumeWorking()
             }
-        } else if newRoundAfterWake {
-            newRoundAfterWake = false
+        } else if isOnBreak {
             logger.notice("System did wake after break, starting a new round")
             reminder.cancelPendingReminders()
             beginWorking(remaining: workInterval)
