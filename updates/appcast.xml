@@ -3,28 +3,20 @@
     <channel>
         <title>EyeBreak</title>
         <item>
-            <title>1.7.2</title>
-            <pubDate>Wed, 16 Dec 2026 09:45:02 +0800</pubDate>
+            <title>1.7.3</title>
+            <pubDate>Tue, 29 Dec 2026 11:14:30 +0800</pubDate>
             <link>https://github.com/yauyy/EyeBreak</link>
-            <sparkle:version>72</sparkle:version>
-            <sparkle:shortVersionString>1.7.2</sparkle:shortVersionString>
+            <sparkle:version>74</sparkle:version>
+            <sparkle:shortVersionString>1.7.3</sparkle:shortVersionString>
             <sparkle:minimumSystemVersion>13.0</sparkle:minimumSystemVersion>
-            <description sparkle:format="markdown"><![CDATA[## 修复
+            <description sparkle:format="markdown"><![CDATA[## 新功能
 
-- 修复开启开机自启后，EyeBreak 可能在登录后不久退出的问题。系统尚未批准自启时，设置页会提示前往系统设置。
-- 再点一次已选的自动继续时间即可取消，计时保持暂停。
-- 调整系统时钟不会打乱正在进行的专注或休息。合盖期间应用退出，重新打开后也能区分睡眠和手动暂停。
-- 下班后手动开始计时的例外会在下个工作时段失效。下班后重开应用时，不再短暂弹出休息提醒。
-- 连环提醒在时钟回拨后会恢复未确认的步骤，切换时区不会重复提醒同一天已确认的步骤。夏令时预览和实际提醒时间保持一致，事项提示音也不会被护眼计时打断。
-- 重开应用后，护眼和起身活动各自延续上次的顺序。
-- 切换系统历法时保留每日番茄记录，连续记录超过 401 天后也能继续累加。
+- 在「设置 → 休息」中关闭「显示休息倒计时弹窗」后，专注到点仍会提醒。点「开始休息」，弹窗就会收起，剩余时间只在菜单栏显示。
+- 休息中随时可以切换显示方式，倒计时会继续。休息结束后照常庆祝，菜单栏恢复原来的显示方式。
 
-## 优化
-
-- 加快多组连环提醒的显示和编辑，关闭使用指南后停止刷新。
-- 菜单中的「设置」去掉了末尾的省略号。
+新开关默认开启，升级后保留原来的休息体验。
 ]]></description>
-            <enclosure url="https://raw.githubusercontent.com/yauyy/EyeBreak/refs/heads/feature/ymy/update-channel/updates/EyeBreak-1.7.2.dmg" length="3753596" type="application/octet-stream" sparkle:edSignature="+8j8cxnkyeDdatpNqztjx/tG/rTptiPagjRUHAI4JIQtjco5bWIUDMpC+1osQc7Bkoq5nAwqeiPml0mE7S3BBw=="/>
+            <enclosure url="https://raw.githubusercontent.com/yauyy/EyeBreak/refs/heads/feature/ymy/update-channel/updates/EyeBreak-1.7.3.dmg" length="3767206" type="application/octet-stream" sparkle:edSignature="gfg3ao+CIxH5N1cyXLdct1P9NtVDiCQNsfJMmr2qbo/nXSZjCtojiRDcMqjiO4MpWbhLBU4a1Dwq3SkUAL+UDQ=="/>
         </item>
     </channel>
 </rss>
