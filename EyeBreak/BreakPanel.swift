@@ -3,7 +3,7 @@ import Combine
 import SwiftUI
 
 /// 休息提醒的悬浮面板：专注结束后一直停留在屏幕右上角，直到用户开始休息或跳过；
-/// 休息中显示倒计时，休息完成后撒花庆祝，然后自动收起。
+/// 休息中按设置显示倒计时，休息完成后撒花庆祝，然后自动收起。
 @MainActor
 final class BreakPanelController {
     final class State: ObservableObject {
@@ -16,6 +16,7 @@ final class BreakPanelController {
 
     private let model: EyeBreakModel
     private let stats: TomatoStats
+    private let defaults: UserDefaults
     private let presentation: BreakPanelPresentation
     private let state = State()
     private var panel: NSPanel?
@@ -24,9 +25,10 @@ final class BreakPanelController {
     /// 面板是否应当显示；淡出动画期间再次显示时据此取消收起
     private var wantsVisible = false
 
-    init(model: EyeBreakModel, stats: TomatoStats) {
+    init(model: EyeBreakModel, stats: TomatoStats, defaults: UserDefaults = .standard) {
         self.model = model
         self.stats = stats
+        self.defaults = defaults
         presentation = BreakPanelPresentation(model: model)
         model.$phase
             .removeDuplicates()
@@ -37,6 +39,15 @@ final class BreakPanelController {
         model.breakCompleted
             .sink { [weak self] in
                 MainActor.assumeIsolated { self?.celebrate() }
+            }
+            .store(in: &cancellables)
+        NotificationCenter.default.publisher(for: UserDefaults.didChangeNotification, object: defaults)
+            .receive(on: RunLoop.main)
+            .sink { [weak self] _ in
+                MainActor.assumeIsolated {
+                    guard let self, self.model.phase == .resting else { return }
+                    self.updateCountdownPanel()
+                }
             }
             .store(in: &cancellables)
     }
@@ -59,10 +70,22 @@ final class BreakPanelController {
             )
         case .resting:
             cancelCelebration()
-            show()
+            updateCountdownPanel()
         case .idle, .working, .paused, .away, .offHours:
             // 休息自然结束时 breakCompleted 先于阶段切换发出，此时正在撒花，稍后再收起
             if !state.celebrating { hide() }
+        }
+    }
+
+    private func updateCountdownPanel() {
+        let showCountdown = defaults.object(forKey: EyeBreakConfig.showBreakCountdownPanelKey) as? Bool ?? true
+        if showCountdown {
+            if !wantsVisible { show() }
+        } else if state.isPresented {
+            // 立即收起提醒，避免淡出时闪现休息倒计时。
+            wantsVisible = false
+            panel?.orderOut(nil)
+            state.isPresented = false
         }
     }
 

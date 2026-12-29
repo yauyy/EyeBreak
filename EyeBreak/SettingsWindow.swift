@@ -445,6 +445,7 @@ final class SettingsExerciseSelection: ObservableObject {
 
 private struct RestExerciseSettings: View {
     @StateObject private var selection: SettingsExerciseSelection
+    @AppStorage(EyeBreakConfig.showBreakCountdownPanelKey) private var showBreakCountdownPanel = true
 
     init(model: EyeBreakModel) {
         _selection = StateObject(wrappedValue: SettingsExerciseSelection(model: model))
@@ -452,7 +453,12 @@ private struct RestExerciseSettings: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 18) {
-            // 长休息放最前面：它决定了下面两类动作各在什么时候轮到
+            VStack(alignment: .leading, spacing: 8) {
+                Toggle(isOn: $showBreakCountdownPanel) { title("显示休息倒计时弹窗") }
+                    .toggleStyle(CuteToggleStyle())
+                hint("关闭后，开始休息时只在菜单栏显示倒计时")
+            }
+            .settingsCard()
             longBreakCard
             VStack(alignment: .leading, spacing: 18) {
                 title("眼睛动作")

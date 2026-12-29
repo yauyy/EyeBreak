@@ -733,6 +733,16 @@
         }
       }
     },
+    "关闭后，开始休息时只在菜单栏显示倒计时": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "When off, the break countdown appears only in the menu bar."
+          }
+        }
+      }
+    },
     "关闭后，起身活动会和眼睛动作一起轮换": {
       "localizations": {
         "en": {
@@ -1319,6 +1329,16 @@
           "stringUnit": {
             "state": "translated",
             "value": "Resumes tomorrow"
+          }
+        }
+      }
+    },
+    "显示休息倒计时弹窗": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Show break countdown panel"
           }
         }
       }

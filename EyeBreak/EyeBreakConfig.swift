@@ -47,6 +47,8 @@ enum EyeBreakConfig {
 
     /// 菜单栏是否在番茄仔旁边显示剩余时间（默认关闭）
     static let showMenuBarTimeKey = "showMenuBarTime"
+    /// 休息中显示悬浮倒计时（默认开启），关闭时只在菜单栏倒计时。
+    static let showBreakCountdownPanelKey = "showBreakCountdownPanel"
     /// 菜单里的本周统计是否展开
     static let showWeekStatsKey = "showWeekStats"
 

@@ -10,6 +10,8 @@ struct LocalizationTests {
     @Test("英文翻译随 App 一起打包", arguments: [
         ("休息一下眼睛吧", "Time to rest your eyes"),
         ("开始休息", "Start break"),
+        ("显示休息倒计时弹窗", "Show break countdown panel"),
+        ("关闭后，开始休息时只在菜单栏显示倒计时", "When off, the break countdown appears only in the menu bar."),
         ("看看 6 米外", "Look 20 feet away"),
         ("喝口水", "Sip some water"),
         ("起身喝几口水", "Get up and sip some water"),

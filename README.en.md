@@ -28,6 +28,8 @@ If the GitHub Release download path returns HTTP 504, the [same signed 1.7 DMG i
 4. When the break ends you collect a tomato, there's a little confetti, and the next round starts
 5. Not a good moment? Choose **In 5 min** or **Skip**
 
+To see the break countdown only in the menu bar, turn off **Show break countdown panel** in **Settings → Break**. The reminder still appears and closes when you press **Start break**. When the break ends, EyeBreak celebrates and the menu bar returns to its usual display.
+
 **It takes care of the details**
 - **Away from the Mac**: after 5 minutes without keyboard or mouse input the timer pauses; a fresh round starts when you're back
 - **Meetings and full screen**: while the microphone is in use or another app is full screen, the reminder waits until you're done

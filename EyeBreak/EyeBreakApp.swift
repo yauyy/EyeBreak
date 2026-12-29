@@ -229,25 +229,31 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 struct MenuBarLabel: View {
     let model: EyeBreakModel
     @AppStorage(EyeBreakConfig.showMenuBarTimeKey) private var showTime = false
+    @AppStorage(EyeBreakConfig.showBreakCountdownPanelKey) private var showBreakCountdownPanel = true
+
+    private var timeDisplay: MenuBarLabelState.TimeDisplay {
+        if showTime { return .always }
+        return showBreakCountdownPanel ? .hidden : .breaksOnly
+    }
 
     var body: some View {
-        MenuBarLabelContent(model: model, showsTime: showTime)
+        MenuBarLabelContent(model: model, timeDisplay: timeDisplay)
     }
 }
 
 /// 偏好由外层读取，使测试的 defaultAppStorage 和设置窗口的修改都能正常传入。
 private struct MenuBarLabelContent: View {
     @StateObject private var state: MenuBarLabelState
-    let showsTime: Bool
+    let timeDisplay: MenuBarLabelState.TimeDisplay
 
-    init(model: EyeBreakModel, showsTime: Bool) {
-        _state = StateObject(wrappedValue: MenuBarLabelState(model: model, showsTime: showsTime))
-        self.showsTime = showsTime
+    init(model: EyeBreakModel, timeDisplay: MenuBarLabelState.TimeDisplay) {
+        _state = StateObject(wrappedValue: MenuBarLabelState(model: model, timeDisplay: timeDisplay))
+        self.timeDisplay = timeDisplay
     }
 
     var body: some View {
         Image(nsImage: MenuBarIcon.compose(assetName: state.presentation.assetName, text: state.presentation.text))
             .accessibilityLabel(state.presentation.accessibility)
-            .onChange(of: showsTime) { state.setShowsTime($0) }
+            .onChange(of: timeDisplay) { state.timeDisplay = $0 }
     }
 }

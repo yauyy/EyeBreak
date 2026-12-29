@@ -4,6 +4,14 @@ import Foundation
 /// 菜单栏只观察自己的显示状态，关闭倒计时时连剩余秒数的订阅也取消。
 @MainActor
 final class MenuBarLabelState: ObservableObject {
+    enum TimeDisplay {
+        case hidden, breaksOnly, always
+
+        func isVisible(in phase: EyeBreakModel.Phase) -> Bool {
+            self == .always || (self == .breaksOnly && phase == .resting)
+        }
+    }
+
     struct Presentation: Equatable {
         let assetName: String
         let text: String?
@@ -55,49 +63,47 @@ final class MenuBarLabelState: ObservableObject {
     @Published private(set) var presentation: Presentation
     private let model: EyeBreakModel
     private var phase: EyeBreakModel.Phase
-    private var showsTime: Bool
+    var timeDisplay: TimeDisplay {
+        didSet { if timeDisplay != oldValue { updateTimeVisibility() } }
+    }
     private var phaseSubscription: AnyCancellable?
     private var secondsSubscription: AnyCancellable?
 
-    init(model: EyeBreakModel, showsTime: Bool) {
+    init(model: EyeBreakModel, timeDisplay: TimeDisplay) {
         self.model = model
         phase = model.phase
-        self.showsTime = showsTime
-        presentation = Presentation(phase: model.phase, remainingSeconds: model.remainingSeconds, showsTime: showsTime)
+        self.timeDisplay = timeDisplay
+        presentation = Presentation(
+            phase: phase, remainingSeconds: model.remainingSeconds, showsTime: timeDisplay.isVisible(in: phase)
+        )
         phaseSubscription = model.$phase
             .removeDuplicates()
             .sink { [weak self] phase in
                 MainActor.assumeIsolated {
                     // @Published 在 willSet 发出新值，不能在此重新读取 model.phase。
                     self?.phase = phase
-                    self?.refresh()
+                    self?.updateTimeVisibility()
                 }
             }
-        if showsTime { observeSeconds() }
     }
 
-    func setShowsTime(_ showsTime: Bool) {
-        guard self.showsTime != showsTime else { return }
-        self.showsTime = showsTime
-        if showsTime {
-            observeSeconds()
-        } else {
+    private func updateTimeVisibility() {
+        if !timeDisplay.isVisible(in: phase) {
             secondsSubscription = nil
-            refresh()
+        } else if secondsSubscription == nil {
+            secondsSubscription = model.$remainingSeconds
+                .removeDuplicates()
+                .dropFirst()
+                .sink { [weak self] seconds in
+                    MainActor.assumeIsolated { self?.refresh(remainingSeconds: seconds) }
+                }
         }
-    }
-
-    private func observeSeconds() {
-        secondsSubscription = model.$remainingSeconds
-            .removeDuplicates()
-            .sink { [weak self] seconds in
-                MainActor.assumeIsolated { self?.refresh(remainingSeconds: seconds) }
-            }
+        refresh()
     }
 
     private func refresh(remainingSeconds: Int? = nil) {
         let next = Presentation(
-            phase: phase, remainingSeconds: remainingSeconds ?? model.remainingSeconds, showsTime: showsTime
+            phase: phase, remainingSeconds: remainingSeconds ?? model.remainingSeconds, showsTime: timeDisplay.isVisible(in: phase)
         )
         guard next != presentation else { return }
         presentation = next

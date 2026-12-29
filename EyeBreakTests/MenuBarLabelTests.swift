@@ -10,7 +10,7 @@ struct MenuBarLabelTests {
     func hiddenTimeDoesNotPublishSeconds() {
         let fixture = Fixture()
         fixture.model.start()
-        let state = MenuBarLabelState(model: fixture.model, showsTime: false)
+        let state = MenuBarLabelState(model: fixture.model, timeDisplay: .hidden)
         var updates = 0
         let subscription = state.objectWillChange.sink { updates += 1 }
         defer { subscription.cancel() }
@@ -27,13 +27,13 @@ struct MenuBarLabelTests {
     func shownTimePublishesOnlyChangedText() {
         let fixture = Fixture()
         fixture.model.start()
-        let state = MenuBarLabelState(model: fixture.model, showsTime: false)
+        let state = MenuBarLabelState(model: fixture.model, timeDisplay: .hidden)
         fixture.advance(5)
         var updates = 0
         let subscription = state.objectWillChange.sink { updates += 1 }
         defer { subscription.cancel() }
 
-        state.setShowsTime(true)
+        state.timeDisplay = .always
         #expect(state.presentation.text == "19:55")
         #expect(updates == 1)
         fixture.model.tick()
@@ -41,9 +41,9 @@ struct MenuBarLabelTests {
         fixture.advance(1)
         #expect(state.presentation.text == "19:54")
         #expect(updates == 2)
-        state.setShowsTime(true)
+        state.timeDisplay = .always
         #expect(updates == 2)
-        state.setShowsTime(false)
+        state.timeDisplay = .hidden
         #expect(updates == 3)
         fixture.advance(1)
         #expect(updates == 3)
@@ -52,7 +52,7 @@ struct MenuBarLabelTests {
     @Test("标签使用发布的新阶段，等待休息与休息中图标、文案一致")
     func phaseTransitionsKeepCorrectPresentation() {
         let fixture = Fixture()
-        let state = MenuBarLabelState(model: fixture.model, showsTime: true)
+        let state = MenuBarLabelState(model: fixture.model, timeDisplay: .always)
         fixture.model.start()
         #expect(state.presentation.assetName == "MenuBarWorking")
         fixture.advance(1200)
@@ -65,10 +65,39 @@ struct MenuBarLabelTests {
         #expect(state.presentation.text == "0:19")
     }
 
+    @Test("仅休息时显示倒计时，结束后恢复图标并停止秒级刷新")
+    func timeOnlyDuringBreak() {
+        let fixture = Fixture()
+        let state = MenuBarLabelState(model: fixture.model, timeDisplay: .breaksOnly)
+        fixture.model.start()
+        #expect(state.presentation.text == nil)
+        fixture.advance(1200)
+        #expect(state.presentation.text == nil)
+
+        fixture.model.startBreak()
+        #expect(state.presentation.text == "0:20")
+        fixture.advance(1)
+        #expect(state.presentation.text == "0:19")
+        state.timeDisplay = .hidden
+        #expect(state.presentation.text == nil)
+        fixture.advance(1)
+        state.timeDisplay = .breaksOnly
+        #expect(state.presentation.text == "0:18")
+        fixture.advance(18)
+        #expect(state.presentation.assetName == "MenuBarWorking")
+        #expect(state.presentation.text == nil)
+
+        var updates = 0
+        let subscription = state.objectWillChange.sink { updates += 1 }
+        defer { subscription.cancel() }
+        fixture.advance(1)
+        #expect(updates == 0)
+    }
+
     @Test("标签销毁后取消订阅，不被计时模型持有")
     func labelStateCanBeReleased() {
         let fixture = Fixture()
-        var state: MenuBarLabelState? = MenuBarLabelState(model: fixture.model, showsTime: true)
+        var state: MenuBarLabelState? = MenuBarLabelState(model: fixture.model, timeDisplay: .always)
         weak let weakState = state
         #expect(weakState != nil)
         state = nil
